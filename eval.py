@@ -51,9 +51,11 @@ console = Console()
 def get_evaluation_files(dataset: str) -> List[str]:
     """Get all JSON files from the specified dataset evaluation directory."""
     if dataset == "arc-agi-1":
-        eval_dir = "/var/shared-space/kudkudak/my_research/ARC-AGI/data/evaluation"
+        eval_dir = "../ARC-AGI/data/evaluation"
+        # eval_dir = "/var/shared-space/kudkudak/my_research/ARC-AGI/data/evaluation"
     elif dataset == "arc-agi-2":
-        eval_dir = "/var/shared-space/kudkudak/my_research/ARC-AGI-2/data/evaluation"
+        # eval_dir = "/var/shared-space/kudkudak/my_research/ARC-AGI-2/data/evaluation"
+        eval_dir = "../ARC-AGI-2/data/evaluation"
     else:
         raise ValueError(f"Unknown dataset: {dataset}. Use 'arc-agi-1' or 'arc-agi-2'")
     

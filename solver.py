@@ -11,10 +11,30 @@ import matplotlib.pyplot as plt
 from rich.console import Console
 from diskcache import Cache
 from visualize import plot_task
+from google import genai
 
 CACHE_DIR = os.environ.get("ARC_CACHE_DIR", os.path.join(os.path.dirname(__file__), ".arc_cache"))
 CACHE = Cache(CACHE_DIR)
 console = Console()
+
+def serialize_gemini_response(response) -> dict:
+    result = {}
+    try:
+        # Extract main output text
+        result["output_text"] = extract_output_text_gemini(response)
+        # Extract text parts from all candidates
+        result["candidates"] = []
+        for candidate in getattr(response, "candidates", []):
+            parts_text = []
+            for part in getattr(candidate.content, "parts", []):
+                if hasattr(part, "text") and part.text:
+                    parts_text.append(part.text)
+            result["candidates"].append({"text_parts": parts_text})
+    except Exception as e:
+        # Fallback catch - store string repr
+        result["error"] = f"Serialization error: {str(e)}"
+        result["raw_repr"] = str(response)
+    return result
 
 def load_task(task_path):
     """Load task from JSON file."""
@@ -156,6 +176,82 @@ def submit_openai_text(prompt: str, api_key: str = None, model: str = None):
     console.log(f"[green]OpenAI text-only response ✓[/green] in {time.time()-start_ts:.2f}s, code_len={len(output_text)}")
     CACHE.set(cache_key, (output_text, data))
     return output_text, data
+
+def extract_output_text_gemini(response) -> str:
+    # Gemini responses have candidates list, each with content.parts
+    # Extract and join all text parts into a single string
+    if not response or not hasattr(response, "candidates"):
+        return ""
+    parts = []
+    candidates = response.candidates
+    if not candidates:
+        return ""
+    # Extract text from first candidate's parts, ignore other modalities if present
+    for part in candidates[0].content.parts:
+        if hasattr(part, "text") and part.text:
+            parts.append(part.text)
+    return "\n".join(parts).strip()
+
+def _compute_prompt_cache_key_text_gemini(prompt: str, model: str | None) -> str:
+    model_id = model or "gemini-2.5-flash"
+    return f"gemini:{model_id}:prompt={prompt}"
+
+def _compute_prompt_cache_key_image_gemini(image_path: str, prompt: str, model: str | None) -> str:
+    model_id = model or "gemini-2.5-flash"
+    return f"gemini:{model_id}:image={image_path}:prompt={prompt}"
+
+def submit_to_gemini_api(image_path: str, prompt: str, model: str = None, recalculate_cache=False, client: genai.Client = None):
+    model = model or "gemini-2.5-flash"
+    cache_key = _compute_prompt_cache_key_image(image_path, prompt, model)
+    if cache_key in CACHE and not recalculate_cache:
+        console.log(f"[dim]Cache hit (image+text): model={model}, image={os.path.basename(image_path)}[/dim]")
+        return CACHE[cache_key]
+
+    # Read image bytes
+    with open(image_path, "rb") as f:
+        image_bytes = f.read()
+
+    start_ts = time.time()
+    console.log(f"Gemini vision+text request → model={model}, image={os.path.basename(image_path)}")
+
+    # Create a Part with inline data for image
+    image_part = genai.types.Part.from_bytes(data=image_bytes, mime_type="image/png")
+    user_content = genai.types.Content(
+        role="user",
+        parts=[
+            genai.types.Part(text=prompt),
+            image_part
+        ]
+    )
+    contents = [user_content]
+
+    response = client.models.generate_content(model=model, contents=contents)
+
+    output_text = extract_output_text_gemini(response)
+    console.log(f"[green]Gemini vision+text response ✓[/green] in {time.time()-start_ts:.2f}s, text_len={len(output_text)}")
+    CACHE.set(cache_key, (output_text, response))
+    return output_text, response
+
+
+def submit_gemini_text(prompt: str, model: str = None, recalculate_cache=False, client: genai.Client = None):
+    model = model or "gemini-2.5-flash"
+    cache_key = _compute_prompt_cache_key_text(prompt, model)
+    if cache_key in CACHE and not recalculate_cache:
+        console.log("[dim]Cache hit (text-only)[/dim]")
+        return CACHE[cache_key]
+
+    start_ts = time.time()
+    console.log(f"Gemini text-only request → model={model}")
+
+    # Prepare content object as a single Content with one Part of text
+    contents = [genai.types.Content(role="user", parts=[genai.types.Part(text=prompt)])]
+    response = client.models.generate_content(model=model, contents=contents)
+
+    output_text = extract_output_text_gemini(response)
+    console.log(f"[green]Gemini text-only response ✓[/green] in {time.time()-start_ts:.2f}s, code_len={len(output_text)}")
+    CACHE.set(cache_key, (output_text, response))
+    return output_text, response
+
 
 def build_codegen_prompt(initial_reasoning: str, task: Dict[str, Any]) -> str:
     train_pairs = task["train"]
@@ -375,7 +471,7 @@ def parse_baseline_predictions(response_text: str, task: Dict[str, Any]) -> Tupl
     except Exception as e:
         return False, f"Error parsing predictions: {e}", None
 
-def main(task_file: str = '../ARC-AGI/data/training/d631b094.json', recalculate_cache=False, ntries: int = 3, prompt_version: str = 'real_world'):
+def main(task_file: str = '../ARC-AGI/data/training/d631b094.json', recalculate_cache=True, ntries: int = 3, prompt_version: str = 'real_world', api: str = 'gemini'):
     # Load task from JSON file
     task_without_test_output = load_task(task_file)
     for ex in task_without_test_output['test']:
@@ -397,7 +493,16 @@ def main(task_file: str = '../ARC-AGI/data/training/d631b094.json', recalculate_
 
     # First LLM call (vision + text) to get reasoning/description
     prompt1 = build_first_prompt(task_without_test_output, prompt_version)
-    first_text, first_raw = submit_to_openai_api(task_image_path, prompt1, recalculate_cache=recalculate_cache)
+
+    if api == 'openai':
+        first_text, first_raw = submit_to_openai_api(task_image_path, prompt1, recalculate_cache=recalculate_cache)
+    elif api == 'gemini':
+        # Initialize Gemini client once (reads GEMINI_API_KEY from env)
+        client = genai.Client()
+        first_text, first_raw = submit_to_gemini_api(task_image_path, prompt1, recalculate_cache=recalculate_cache, client=client, model="gemini-2.5-pro")
+    else:
+        raise ValueError(f"Unknown api: {api}")
+
     console.log(f"First call (vision+text) produced description_len={len(first_text)}")
     console.log("First call output_text:")
     console.log(first_text)
@@ -428,13 +533,20 @@ def main(task_file: str = '../ARC-AGI/data/training/d631b094.json', recalculate_
         while attempt < max(1, int(ntries)) and not success:
             attempt += 1
             console.log(f"Codegen attempt {attempt}/{ntries}")
-            code_text, code_raw = submit_openai_text(code_prompt)
+
+            if api == 'openai':
+                code_text, code_raw = submit_openai_text(code_prompt)
+            elif api == 'gemini':
+                code_text, code_raw = submit_gemini_text(code_prompt, client=client, model="gemini-2.5-pro")
+            else:
+                raise ValueError(f"Unknown api: {api}")
+
             ok, err, preds = execute_and_validate_generated_code(code_text, task_without_test_output)
             code_attempts.append({
                 "attempt": attempt,
                 "prompt": code_prompt,
                 "code": code_text,
-                "raw_response": code_raw,
+                "raw_response": serialize_gemini_response(code_raw) if api == 'gemini' else code_raw,
                 "error": err,
                 "passed_train": ok,
             })
@@ -471,7 +583,7 @@ def main(task_file: str = '../ARC-AGI/data/training/d631b094.json', recalculate_
         "first_call": {
             "prompt": prompt1,
             "output_text": first_text,
-            "raw_response": first_raw,
+            "raw_response": serialize_gemini_response(first_raw) if api == 'gemini' else first_raw,
         },
         "code_attempts": code_attempts,
         "predictions": predictions,
